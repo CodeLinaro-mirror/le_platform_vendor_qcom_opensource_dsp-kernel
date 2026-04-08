@@ -23,9 +23,22 @@ $(info within KBUILD file CONFIG_ARCH_CANOE = $(CONFIG_ARCH_CANOE))
 ccflags-y += -DCONFIG_QCOM_FASTRPC_TRUSTED=1
 endif
 
+ifeq ($(CONFIG_ARCH_PEBBLE), y)
+LINUXINCLUDE := $(SOCINCLUDE) $(LINUXINCLUDE)
+endif
+
+ifeq ($(CONFIG_QCOM_FASTRPC_TRUSTED), m)
 frpc-trusted-adsprpc-y := dsp/fastrpc.o	\
 					 dsp/fastrpc_socket.o \
 					 dsp/fastrpc_sysfs.o \
 					 dsp/fastrpc_timeline.o \
 
 obj-m := frpc-trusted-adsprpc.o
+else
+obj-m := frpc-adsprpc.o
+frpc-adsprpc-y := dsp/fastrpc.o \
+                  dsp/fastrpc_rpmsg.o \
+                  dsp/fastrpc_scheduler.o \
+                  dsp/fastrpc_sysfs.o \
+                  dsp/fastrpc_timeline.o
+endif

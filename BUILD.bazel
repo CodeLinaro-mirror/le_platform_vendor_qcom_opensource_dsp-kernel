@@ -95,6 +95,10 @@ define_modules("pebble", "perf", "no")
 
 define_modules("pebble", "consolidate", "no")
 
+define_modules("pebble-le", "debug-defconfig", "no")
+
+define_modules("pebble-le", "defconfig", "no")
+
 define_modules("hamoa", "perf", "no")
 
 define_modules("hamoa", "consolidate", "no")

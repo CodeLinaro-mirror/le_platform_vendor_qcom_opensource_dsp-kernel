@@ -267,6 +267,7 @@ static void fastrpc_recv_new_server(struct frpc_transport_session_control *sessi
 {
 	u32 remote_server_instance = session_control->remote_server_instance;
 	int err = 0;
+	bool missed_del_server = false;
 
 	/* Ignore EOF marker */
 	if (!node && !port) {
@@ -285,13 +286,21 @@ static void fastrpc_recv_new_server(struct frpc_transport_session_control *sessi
 	}
 
 	mutex_lock(&session_control->frpc_socket.socket_mutex);
+	if (session_control->remote_server_online) {
+		ktime_get_boottime_ts64(&session_control->missed_del_notif_ts);
+		missed_del_server = true;
+	}
 	session_control->frpc_socket.remote_sock_addr.sq_family = AF_QIPCRTR;
 	session_control->frpc_socket.remote_sock_addr.sq_node = node;
 	session_control->frpc_socket.remote_sock_addr.sq_port = port;
 	session_control->remote_server_online = true;
 	mutex_unlock(&session_control->frpc_socket.socket_mutex);
-	dev_info(scctx->dev, "Remote server is up: remote ID (0x%x), node %u, port %u",
-				remote_server_instance, node, port);
+	if (missed_del_server)
+		dev_warn(scctx->dev,
+				"Remote server (0x%x) re-registered without a preceding del_server notification\n",
+				remote_server_instance);
+	dev_info(scctx->dev, "Remote server is up: remote ID (0x%x), node %u, port %u, missed_del_server %d\n",
+				remote_server_instance, node, port, missed_del_server);
 }
 
 static void fastrpc_recv_del_server(struct frpc_transport_session_control *session_control,
@@ -486,7 +495,9 @@ int fastrpc_transport_send(struct fastrpc_channel_ctx *cctx, void *rpc_msg, uint
 	}
 
 	ret = kernel_sendmsg(frpc_socket->sock, &remote_server, &msg, 1, msg.iov_len);
-	if (ret > 0)
+	if (ret < 0)
+		dev_err_ratelimited(scctx->dev, "Transport send failed with ret %d\n", ret);
+	else
 		ret = 0;
 
 	mutex_unlock(&frpc_socket->socket_mutex);

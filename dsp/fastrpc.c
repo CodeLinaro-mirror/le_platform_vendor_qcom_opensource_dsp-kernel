@@ -4283,10 +4283,16 @@ void fastrpc_free_user(struct fastrpc_user *fl)
 {
 	struct fastrpc_map *map = NULL, *m = NULL;
 	unsigned long flags;
+	struct fastrpc_notif_rsp *inotif, *n1;
 
 	spin_lock_irqsave(&fl->proc_state_notif.nqlock, flags);
 	atomic_add(1, &fl->proc_state_notif.notif_queue_count);
 	wake_up_interruptible(&fl->proc_state_notif.notif_wait_queue);
+	list_for_each_entry_safe(inotif, n1, &fl->notif_queue, notifn) {
+		list_del_init(&inotif->notifn);
+		atomic_sub(1, &fl->proc_state_notif.notif_queue_count);
+		kfree(inotif);
+	}
 	spin_unlock_irqrestore(&fl->proc_state_notif.nqlock, flags);
 
 	fastrpc_context_list_free(fl);

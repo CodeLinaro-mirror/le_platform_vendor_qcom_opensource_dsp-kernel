@@ -567,6 +567,31 @@ static int register_remote_server_notifications(struct fastrpc_socket *frpc_sock
 }
 
 /**
+ * fastrpc_socket_device_deregister() - Deregister fastrpc misc device nodes.
+ *
+ * Deregister the device nodes created for scctx during CB probe. The
+ * device node memory is devm-managed on the CB device, so this must be
+ * called before the CB device is unbound.
+ */
+static void fastrpc_socket_device_deregister(void)
+{
+	if (!scctx)
+		return;
+	if (scctx->fdevice) {
+		misc_deregister(&scctx->fdevice->miscdev);
+		scctx->fdevice = NULL;
+	}
+	if (scctx->legacy_fdevice) {
+		misc_deregister(&scctx->legacy_fdevice->miscdev);
+		scctx->legacy_fdevice = NULL;
+	}
+	if (scctx->legacy_secure_fdevice) {
+		misc_deregister(&scctx->legacy_secure_fdevice->miscdev);
+		scctx->legacy_secure_fdevice = NULL;
+	}
+}
+
+/**
  * fastrpc_transport_init() - Initialize sockets for fastrpc driver.
  *
  * Initialize and create all sockets that are enabled from all channels
@@ -594,7 +619,7 @@ int fastrpc_transport_init(void)
 	mutex_init(&g_frpc_dma_heaps.heap_mut);
 
 	sock = create_socket(session_control);
-	if (!sock) {
+	if (IS_ERR(sock)) {
 		err = PTR_ERR(sock);
 		goto bail;
 	}
@@ -625,10 +650,7 @@ int fastrpc_transport_init(void)
 	err = 0;
 bail:
 	if (err) {
-		kfree(scctx->domain);
-		scctx->domain = NULL;
-		kvfree(scctx);
-		scctx = NULL;
+		fastrpc_transport_deinit();
 		pr_err("fastrpc_transport_init failed with err %d\n", err);
 	}
 	return err;
@@ -696,4 +718,37 @@ void ssr_timer_callback(struct timer_list *timer)
 bool fastrpc_is_device_crashing(struct fastrpc_channel_ctx *cctx)
 {
 	return false;
+}
+
+void fastrpc_deregister_device_nodes(void)
+{
+	fastrpc_socket_device_deregister();
+}
+
+/**
+ * fastrpc_get_cb_cctx() - Get the channel context for a CB device.
+ * @dev: CB device (unused, single channel in trusted VM).
+ *
+ * Return: the global socket channel context, or NULL if not allocated.
+ */
+struct fastrpc_channel_ctx *fastrpc_get_cb_cctx(struct device *dev)
+{
+	return scctx;
+}
+
+/**
+ * fastrpc_transport_release_cctx() - Free the socket channel context.
+ *
+ * Must be called only after all CB devices are removed, as
+ * fastrpc_cb_remove() still accesses scctx.
+ */
+void fastrpc_transport_release_cctx(void)
+{
+	if (!scctx)
+		return;
+
+	kfree(scctx->domain);
+	scctx->domain = NULL;
+	kvfree(scctx);
+	scctx = NULL;
 }

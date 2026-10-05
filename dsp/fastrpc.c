@@ -11362,7 +11362,7 @@ static int fastrpc_cb_probe(struct platform_device *pdev)
 				buf->phys, buf->size, NUMA_NO_NODE);
 		if (err) {
 				dev_err(&pdev->dev, "gen_pool_add_virt failed with err %d", err);
-			goto genpool_add_bail;
+			goto genpool_create_bail;
 		}
 		smmucb->frpc_genpool = gen_pool;
 		smmucb->frpc_genpool_buf = buf;
@@ -11418,8 +11418,6 @@ bail:
 	if (!err)
 		dev_info(dev, "Successfully added %s", dev->kobj.name);
 	return err;
-genpool_add_bail:
-	gen_pool_destroy(gen_pool);
 genpool_create_bail:
 	iommu_unmap(domain, smmucb->genpool_iova, smmucb->genpool_size);
 iommu_map_bail:
@@ -11444,10 +11442,7 @@ static void fastrpc_genpool_free(struct fastrpc_smmu *smmucb)
 	if (!smmucb)
 		return;
 	buf = smmucb->frpc_genpool_buf;
-	if (smmucb->frpc_genpool) {
-		gen_pool_destroy(smmucb->frpc_genpool);
-		smmucb->frpc_genpool = NULL;
-	}
+	smmucb->frpc_genpool = NULL;
 	if (buf && smmucb->dev) {
 		domain = iommu_get_domain_for_dev(smmucb->dev);
 		if (domain) {
@@ -11468,12 +11463,17 @@ static void fastrpc_cb_remove(struct platform_device *pdev)
 static int fastrpc_cb_remove(struct platform_device *pdev)
 #endif
 {
-	struct fastrpc_channel_ctx *cctx = dev_get_drvdata(pdev->dev.parent);
+	struct fastrpc_channel_ctx *cctx = fastrpc_get_cb_cctx(&pdev->dev);
 	struct fastrpc_smmu *smmucb = dev_get_drvdata(&pdev->dev),
 							*ismmucb = NULL;
 	struct fastrpc_pool_ctx *sess = smmucb->sess;
 	unsigned long flags;
 	int i = 0, j = 0;
+
+	if (!cctx) {
+		dev_err(&pdev->dev, "%s: channel ctx not available, Skip cb cleanup\n", __func__);
+		goto bail;
+	}
 
 	if (sess->pd_type == ROOT_PD || sess->pd_type == NS_CHANNEL_SHARED) {
 		fastrpc_rootheap_buf_list_free(cctx);
@@ -11506,6 +11506,7 @@ static int fastrpc_cb_remove(struct platform_device *pdev)
 		}
 	}
 	spin_unlock_irqrestore(&cctx->lock, flags);
+bail:
 	dev_info(&pdev->dev, "Successfully removed %s", pdev->dev.kobj.name);
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 10, 0)
         return 0;
@@ -12497,7 +12498,9 @@ static int fastrpc_init(void)
 	return 0;
 
 transport_init_bail:
+	fastrpc_deregister_device_nodes();
 	platform_driver_unregister(&fastrpc_cb_driver);
+	fastrpc_transport_release_cctx();
 platform_register_bail:
 	fastrpc_sysfs_deregister_kset();
 	idr_destroy(&g_frpc.mdctx_idr);
@@ -12516,6 +12519,7 @@ static void fastrpc_exit(void)
 	fastrpc_sysfs_deregister_kset();
 	mutex_destroy(&g_frpc.hmut);
 	fastrpc_transport_deinit();
+	fastrpc_transport_release_cctx();
 #ifdef CONFIG_DEBUG_FS
 	debugfs_remove_recursive(g_frpc.debugfs_root);
 #endif

@@ -800,3 +800,20 @@ bool fastrpc_is_device_crashing(struct fastrpc_channel_ctx *cctx)
 	}
 	return crash;
 }
+
+
+void fastrpc_deregister_device_nodes(void)
+{
+	/* nodes are removed in fastrpc_rpmsg_remove() */
+	return;
+}
+
+struct fastrpc_channel_ctx *fastrpc_get_cb_cctx(struct device *dev)
+{
+	return dev_get_drvdata(dev->parent);
+}
+
+void fastrpc_transport_release_cctx(void)
+{
+	return;
+}

@@ -5100,6 +5100,7 @@ static int fastrpc_internal_control(struct fastrpc_user *fl,
 	int err = 0;
 	struct fastrpc_channel_ctx *cctx = fl->cctx;
 	u32 latency = 0, cpu = 0;
+	bool vote_active = false;
 
 	if (!cp) {
 		return -EINVAL;
@@ -5107,10 +5108,13 @@ static int fastrpc_internal_control(struct fastrpc_user *fl,
 
 	switch (cp->req) {
 	case FASTRPC_CONTROL_LATENCY:
-		if (cp->lp.enable)
+		if (cp->lp.enable) {
 			latency =  cctx->qos_latency;
-		else
+			vote_active = true;
+		} else {
 			latency = PM_QOS_RESUME_LATENCY_DEFAULT_VALUE;
+			vote_active = false;
+		}
 		if (latency == 0)
 			return -EINVAL;
 		if (!(cctx->lowest_capacity_core_count && fl->dev_pm_qos_req)) {
@@ -5139,9 +5143,11 @@ static int fastrpc_internal_control(struct fastrpc_user *fl,
 			if (err < 0) {
 				dev_err(fl->cctx->dev, "QoS with lat %u failed for CPU %d, err %d, req %d\n",
 					latency, cpu, err, fl->qos_request);
+				vote_active = !vote_active;
 				break;
 			}
 		}
+		fl->pm_qos_vote_active = vote_active;
 		if (err >= 0) {
 			fl->qos_request = 1;
 			err = 0;
@@ -8199,6 +8205,78 @@ static const struct of_device_id fastrpc_match_table[] = {
 	{ .compatible = "qcom,fastrpc-compute-cb", },
 	{}
 };
+
+/*
+ * Iterate all users with an active QoS latency vote and update the request to
+ * @latency. Uses fastrpc_file_get/put to keep each user object alive across the
+ * window where cctx->lock is not held.
+ * Returns 0 on success, or the first negative error from dev_pm_qos_update_request.
+ * All users are attempted even on partial failure.
+ */
+int fastrpc_pm_users_update_latency(struct fastrpc_channel_ctx *cctx,
+					    u32 latency)
+{
+	struct fastrpc_user **users;
+	struct fastrpc_user *fl;
+	unsigned long flags;
+	int count = 0, i, cpu, ret, err = 0;
+
+	if (!cctx->lowest_capacity_core_count)
+		return 0;
+
+	/* First pass: count eligible users under the lock */
+	spin_lock_irqsave(&cctx->lock, flags);
+	list_for_each_entry(fl, &cctx->users, user) {
+		if (fl->qos_request && fl->dev_pm_qos_req && fl->pm_qos_vote_active)
+			count++;
+	}
+	spin_unlock_irqrestore(&cctx->lock, flags);
+
+	if (!count)
+		return 0;
+
+	users = kcalloc(count, sizeof(*users), GFP_KERNEL);
+	if (!users) {
+		dev_info(cctx->dev, "%s failed to allocate memory", __func__);
+		return -ENOMEM;
+	}
+
+	/* Second pass: grab references while the lock is held */
+	count = 0;
+	spin_lock_irqsave(&cctx->lock, flags);
+	list_for_each_entry(fl, &cctx->users, user) {
+		if (!fl->qos_request || !fl->dev_pm_qos_req || !fl->pm_qos_vote_active)
+			continue;
+		if (!fastrpc_file_get(fl))
+			users[count++] = fl;
+	}
+	spin_unlock_irqrestore(&cctx->lock, flags);
+
+	/* Update QoS requests outside the spinlock */
+	for (i = 0; i < count; i++) {
+		fl = users[i];
+		mutex_lock(&fl->pm_qos_mutex);
+		for (cpu = 0; cpu < cctx->lowest_capacity_core_count; cpu++) {
+			if (!dev_pm_qos_request_active(&fl->dev_pm_qos_req[cpu]))
+				continue;
+			ret = dev_pm_qos_update_request(&fl->dev_pm_qos_req[cpu],
+							latency);
+			if (ret < 0) {
+				dev_err(cctx->dev,
+					"%s: QoS update to %u failed for cpu %d, err %d\n",
+					__func__, latency, cpu, ret);
+				if (!err)
+					err = ret;
+			}
+		}
+		mutex_unlock(&fl->pm_qos_mutex);
+		fastrpc_file_put(fl, false);
+	}
+
+	kfree(users);
+
+	return err;
+}
 
 static struct platform_driver fastrpc_cb_driver = {
 	.probe = fastrpc_cb_probe,

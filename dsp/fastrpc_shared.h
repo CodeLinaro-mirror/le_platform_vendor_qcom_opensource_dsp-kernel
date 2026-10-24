@@ -339,6 +339,11 @@ struct qna_discrete_alloc;
 /* Default buffer size for preload memory */
 #define FASTRPC_DEFAULT_PRELOAD_BUF_SIZE (0x500000)
 
+#ifdef CONFIG_FASTRPC_QNA
+/* Default preload buffer size for discrete domains */
+#define FASTRPC_DISCRETE_PRELOAD_BUF_SIZE (4ULL * 1024 * 1024)
+#endif
+
 /* Position of priority in frpc tid for glink msg packet */
 #define PRIORITY_POS_IN_FRPC_TID 26
 
@@ -1523,6 +1528,13 @@ struct fastrpc_channel_ctx {
 	struct completion rpmsg_remove_start;
 	/* Buffer donated for preloading operations */
 	struct fastrpc_buf *preload_buf;
+#ifdef CONFIG_FASTRPC_QNA
+	/*
+	 * Contiguous local discrete buffer donated for shell preloading on
+	 * discrete domain.
+	 */
+	struct qna_discrete_alloc *preload_sg;
+#endif
 	/* Per-channel NPU workinfo FIFO queue */
 	struct npu_workinfo_node *npu_workinfo_head;
 	struct npu_workinfo_node *npu_workinfo_tail;

@@ -3973,6 +3973,57 @@ static int fastrpc_qna_alloc(struct fastrpc_channel_ctx *cctx,
 }
 
 /*
+ * Allocate the single contiguous local-memory block used for shell
+ * preloading on discrete domains. The QNA descriptor is channel-scoped and
+ * is released when the FastRPC channel is removed.
+ */
+static int fastrpc_qna_alloc_preload(struct fastrpc_channel_ctx *cctx,
+	struct qna_discrete_alloc **sg)
+{
+	struct qna_discrete_alloc *alloc = NULL;
+	unsigned int domain_id = (unsigned int)cctx->domain->instance_id;
+	struct qna_mem_alloc_params alloc_params = {
+		.size        = FASTRPC_DISCRETE_PRELOAD_BUF_SIZE,
+		.flags       = QNA_MEM_FLAG_CHANNEL_SCOPED |
+				QNA_MEM_FLAG_CONTIG_ALIGN,
+		.type        = FASTRPC_DISCRETE_LOCAL_MEM,
+		.domains     = &domain_id,
+		.num_domains = 1,
+		.card_no     = cctx->domain->card,
+		.label       = "preload",
+	};
+	struct qna_mem_req_payload req = {
+		.req_id = QNA_MEM_ALLOC,
+		.params = &alloc_params,
+		.size   = sizeof(alloc_params),
+	};
+	int err;
+
+	err = qna_mem_request(&req);
+	if (err) {
+		dev_err(cctx->dev,
+			"Error %d: %s: QNA preload alloc of size %llu failed for domain %u\n",
+			err, __func__, alloc_params.size, domain_id);
+		return err;
+	}
+
+	alloc = alloc_params.alloc;
+	if (!alloc || !alloc->blocks || alloc->num_blocks != 1 ||
+		alloc->total_size != FASTRPC_DISCRETE_PRELOAD_BUF_SIZE ||
+		alloc->blocks[0].size != FASTRPC_DISCRETE_PRELOAD_BUF_SIZE) {
+		dev_err(cctx->dev,
+			"Error: %s: invalid QNA preload allocation for domain %u\n",
+			__func__, domain_id);
+		if (alloc)
+			fastrpc_discrete_free_sg(&alloc);
+
+		return -EINVAL;
+	}
+	*sg = alloc;
+	return 0;
+}
+
+/*
  * fastrpc_discrete_alloc_rootheap - allocate a rootheap with SG donation.
  *
  * @fl:   fastrpc user object for the spawn
@@ -4439,6 +4490,10 @@ bail:
  */
 static void fastrpc_preload_mem_free(struct fastrpc_channel_ctx *cctx)
 {
+#ifdef CONFIG_FASTRPC_QNA
+	if (cctx->preload_sg)
+		fastrpc_discrete_free_sg(&cctx->preload_sg);
+#endif
 	if (!cctx->preload_buf)
 		return;
 	__fastrpc_buf_free(cctx->preload_buf);
@@ -4467,10 +4522,55 @@ static int fastrpc_preload_mem_alloc(struct fastrpc_channel_ctx *cctx,
 	int err = 0;
 	unsigned long flags = 0;
 	struct fastrpc_buf *buf = NULL;
+#ifdef CONFIG_FASTRPC_QNA
+	struct qna_discrete_alloc *sg = NULL;
+#endif
 
 
 	if (!cctx->dsp_attributes[FASTRPC_PRELOAD_SUPPORT])
 		return err;
+
+#ifdef CONFIG_FASTRPC_QNA
+	/* For discrete domains, allocate preload buf from discrete memory */
+	if (cctx->domain->card > SOC_CARD_ID) {
+		if (!cctx->preload_sg) {
+			err = fastrpc_qna_alloc_preload(cctx, &sg);
+			if (err)
+				goto bail;
+		}
+
+		spin_lock_irqsave(&cctx->lock, flags);
+		if (!cctx->preload_sg) {
+			cctx->preload_sg = sg;
+			sg = NULL;
+		}
+		spin_unlock_irqrestore(&cctx->lock, flags);
+
+		if (sg)
+			fastrpc_discrete_free_sg(&sg);
+
+		if (!cctx->preload_sg) {
+			err = -ENOMEM;
+			goto bail;
+		}
+
+		/* QNA returns a physical address; publish it explicitly as SID 0. */
+		*pageslen = page_num;
+		pages[page_num - 1].addr = cctx->preload_sg->blocks[0].addr;
+		RECONSTRUCT_IOVA_FROM_SID_PA((u64)0, pages[page_num - 1].addr,
+			SID_POS_IN_IOVA);
+		pages[page_num - 1].size = cctx->preload_sg->blocks[0].size;
+		return 0;
+	}
+#else
+	if (cctx->domain->card > SOC_CARD_ID) {
+		err = -ENODEV;
+		dev_err(cctx->dev,
+			"Error %d: %s: discrete mem-mgr unavailable for card %u\n",
+			err, __func__, cctx->domain->card);
+		goto bail;
+	}
+#endif
 
 	if (!cctx->preload_buf) {
 		err = fastrpc_alloc_root_session_buf(cctx, &buf,

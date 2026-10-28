@@ -936,6 +936,7 @@ struct frpc_transport_session_control {
 	bool remote_server_online;             // Flag to indicate remote server status
 	struct work_struct work;               // work for handling incoming messages
 	struct workqueue_struct *wq;           // workqueue to post @work on
+	struct timespec64 missed_del_notif_ts; // last new_server seen after a missed del_server
 };
 
 struct fastrpc_phy_page {

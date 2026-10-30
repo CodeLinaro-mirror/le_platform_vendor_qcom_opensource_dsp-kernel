@@ -1045,6 +1045,10 @@ int fastrpc_work_add(struct fastrpc_user *fl,
 					      &sched->executing_list);
 				sched->ref_prio = min(wnode->eff_prio,
 						      sched->ref_prio);
+				trace_fastrpc_npu_sched("fastrpc_work_add:fast_path",
+						wnode->handle, wnode->app_id, fl,
+						WORK_STATE_ADMITTED, wnode->work_prio,
+						wnode->eff_prio, sched->ref_prio, 0);
 				wnode->wait_done = NULL;
 				wnode->result = NULL;
 
@@ -1251,6 +1255,10 @@ int fastrpc_work_remove(struct fastrpc_user *fl,
 			list_del(&wnode->app_node);
 			list_del_init(&wnode->user_node);
 			fastrpc_recalc_ref_prio(sched);
+			trace_fastrpc_npu_sched("fastrpc_work_remove:fast_path",
+					wnode->handle, wnode->app_id, fl,
+					WORK_STATE_DONE, wnode->work_prio,
+					wnode->eff_prio, sched->ref_prio, 0);
 
 			/*
 			 * Freeing this work may make a PENDING work

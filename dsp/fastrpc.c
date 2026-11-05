@@ -10988,6 +10988,12 @@ void frpc_coredump(struct fastrpc_channel_ctx *cctx,
 	unsigned long flags;
 	struct list_head lgmaps_list;
 
+	/*
+	 * Skip coredump for discrete NSP domains
+	 */
+	if (cctx->domain->card != SOC_CARD_ID)
+		return;
+
 	INIT_LIST_HEAD(&lgmaps_list);
 
 	spin_lock_irqsave(&cctx->lock, flags);

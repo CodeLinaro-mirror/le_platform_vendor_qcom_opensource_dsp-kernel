@@ -343,11 +343,14 @@ static struct fastrpc_work_node *fastrpc_find_work(
 }
 
 /*
- * Scan hashtable for apps whose priority changed and re-key their pending
- * works.  For each changed app: erase its pending works from the rbtree,
- * update eff_prio, and reinsert.  On a populated table, empty and unchanged
- * buckets are skipped; on a cleared table (setSchedulingConfigs({})) every
- * app reverts to the default, so all buckets are visited.
+ * Scan hashtable for apps whose priority changed and apply the new priority
+ * to their works.  For each changed app: erase its pending works from the
+ * rbtree, update eff_prio, and reinsert; update eff_prio of its executing
+ * works in place (they keep running, nothing is preempted).  ref_prio is then
+ * recomputed so admission compares against current priorities.  On a
+ * populated table, empty and unchanged buckets are skipped; on a cleared
+ * table (setSchedulingConfigs({})) every app reverts to the default, so all
+ * buckets are visited.
  * Must be called under sched->lock.
  */
 static void fastrpc_apply_prio_updates(struct fastrpc_scheduler *sched)
@@ -406,11 +409,21 @@ static void fastrpc_apply_prio_updates(struct fastrpc_scheduler *sched)
 					-1, entry->cur_prio, new_prio,
 					sched->ref_prio, 0);
 
-		/* Re-key only PENDING works for this app */
+		/*
+		 * Re-key PENDING works in the rbtree.  Refresh eff_prio of
+		 * ADMITTED works in place: they are not in the rbtree and keep
+		 * running, but a stale admitted priority would otherwise hold
+		 * this app's next work behind its own running work.
+		 */
 		list_for_each_entry_safe(work, tmp,
 					 &entry->works, app_node) {
-			if (atomic_read(&work->state) !=
-			    WORK_STATE_PENDING)
+			int state = atomic_read(&work->state);
+
+			if (state == WORK_STATE_ADMITTED) {
+				work->eff_prio = new_prio + work->work_prio;
+				continue;
+			}
+			if (state != WORK_STATE_PENDING)
 				continue;
 			rb_erase(&work->rb_node,
 				 &sched->pending_tree);
@@ -421,14 +434,12 @@ static void fastrpc_apply_prio_updates(struct fastrpc_scheduler *sched)
 	}
 
 	/*
-	 * A clear re-keys PENDING work but never changes the eff_prio of
-	 * already-executing works — they run to completion at their admitted
-	 * priority, exactly as in the populated-table update path.  Recompute
+	 * Executing works may have been refreshed above (or, for a cleared
+	 * table, ref_prio may be pinned to the old default).  Recompute
 	 * ref_prio from the executing set so admission uses the true running
-	 * minimum instead of being pinned to the default.
+	 * minimum.
 	 */
-	if (cleared)
-		fastrpc_recalc_ref_prio(sched);
+	fastrpc_recalc_ref_prio(sched);
 }
 
 static void fastrpc_work_node_free(struct fastrpc_work_node *work)
@@ -753,6 +764,7 @@ static int fastrpc_scheduler_thread(void *data)
 			 * min() instead of a full O(n) rescan.
 			 */
 			atomic_set(&work->state, WORK_STATE_ADMITTED);
+			work->admit_eff_prio = work->eff_prio;
 			list_add_tail(&work->exec_node,
 				      &sched->executing_list);
 			sched->ref_prio = min(work->eff_prio, sched->ref_prio);
@@ -1041,6 +1053,7 @@ int fastrpc_work_add(struct fastrpc_user *fl,
 				INIT_LIST_HEAD(&wnode->staging_node);
 				atomic_set(&wnode->state,
 					   WORK_STATE_ADMITTED);
+				wnode->admit_eff_prio = wnode->eff_prio;
 				list_add_tail(&wnode->exec_node,
 					      &sched->executing_list);
 				sched->ref_prio = min(wnode->eff_prio,
@@ -1225,8 +1238,9 @@ int fastrpc_work_remove(struct fastrpc_user *fl,
 				     WORK_STATE_DONE);
 		if (old != WORK_STATE_ADMITTED)
 			break;
-		pr_debug("%s: handle=0x%llx app_id=%d ADMITTED -> DONE\n",
-			__func__, wnode->handle, wnode->app_id);
+		pr_debug("%s: handle=0x%llx app_id=%d eff_prio=%u admit_eff_prio=%u ADMITTED -> DONE\n",
+			__func__, wnode->handle, wnode->app_id,
+			wnode->eff_prio, wnode->admit_eff_prio);
 		trace_fastrpc_npu_sched(__func__, wnode->handle, wnode->app_id, fl,
 					WORK_STATE_DONE, wnode->work_prio,
 					wnode->eff_prio, sched->ref_prio, 0);
@@ -1726,8 +1740,9 @@ void fastrpc_scheduler_user_cleanup(struct fastrpc_user *fl)
 					     WORK_STATE_ADMITTED,
 					     WORK_STATE_DONE);
 			if (old == WORK_STATE_ADMITTED) {
-				pr_debug("%s: handle=0x%llx app_id=%d ADMITTED -> DONE\n",
-					__func__, work->handle, work->app_id);
+				pr_debug("%s: handle=0x%llx app_id=%d eff_prio=%u admit_eff_prio=%u ADMITTED -> DONE\n",
+					__func__, work->handle, work->app_id,
+					work->eff_prio, work->admit_eff_prio);
 				trace_fastrpc_npu_sched(__func__, work->handle,
 							work->app_id, work->fl,
 							WORK_STATE_DONE,

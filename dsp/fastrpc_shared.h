@@ -2237,5 +2237,8 @@ int fastrpc_setup_service_locator(struct fastrpc_channel_ctx *cctx, char *client
 				char *service_name, char *service_path, int spd_session);
 int fastrpc_npu_post_workinfo(struct fastrpc_channel_ctx *cctx,
 			      struct npu_work_info *info);
+struct fastrpc_channel_ctx *fastrpc_get_cb_cctx(struct device *dev);
+void fastrpc_transport_release_cctx(void);
+void fastrpc_deregister_device_nodes(void);
 
 #endif /* __FASTRPC_SHARED_H__ */

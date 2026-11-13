@@ -3922,7 +3922,7 @@ static void fastrpc_discrete_free_sg(struct qna_discrete_alloc **sg)
  *
  * Issues a QNA_MEM_ALLOC to the QNA memory manager on the channel's
  * domain. Fails if the resulting allocation is too scattered to fit
- * within FASTRPC_MAX_SG_PAGES_PER_BUF blocks.
+ * within QNA_MAX_SG_BLOCKS_PER_BUF blocks.
  *
  * Returns 0 on success, negative errno on failure.
  */
@@ -3962,9 +3962,9 @@ static int fastrpc_qna_alloc(struct fastrpc_channel_ctx *cctx,
 		return -EINVAL;
 	}
 
-	if (alloc->num_blocks > FASTRPC_MAX_SG_PAGES_PER_BUF) {
+	if (alloc->num_blocks > QNA_MAX_SG_BLOCKS_PER_BUF) {
 		dev_err(cctx->dev, "Error: %s: %s SG has %llu blocks, exceeds cap %u\n",
-			__func__, label, alloc->num_blocks, FASTRPC_MAX_SG_PAGES_PER_BUF);
+			__func__, label, alloc->num_blocks, QNA_MAX_SG_BLOCKS_PER_BUF);
 		fastrpc_discrete_free_sg(&alloc);
 		return -E2BIG;
 	}
@@ -4995,9 +4995,7 @@ static int fastrpc_init_create_process(struct fastrpc_user *fl,
 	struct fastrpc_invoke_args args[FASTRPC_CREATE_PROCESS_NARGS] = {0};
 	struct fastrpc_enhanced_invoke ioctl;
 	struct fastrpc_phy_page pages[NUM_PAGES_WITH_PERF_TIMLINE_DSP_K_SHAREDBUF] = {0};
-	struct fastrpc_phy_page flat_pages[(NUM_PAGES_WITH_PERF_TIMLINE_DSP_K_SHAREDBUF -
-		FASTRPC_NUM_SG_CAPABLE_BUFS) +
-		FASTRPC_NUM_SG_CAPABLE_BUFS * FASTRPC_MAX_SG_PAGES_PER_BUF] = {0};
+	struct fastrpc_phy_page *flat_pages = NULL;
 	struct fastrpc_map *configmap = NULL;
 	struct fastrpc_buf *imem = NULL;
 	struct fastrpc_pool_ctx *sctx = NULL;
@@ -5006,9 +5004,7 @@ static int fastrpc_init_create_process(struct fastrpc_user *fl,
 	struct fastrpc_process_create_sgl_args inbuf_sgl = {0};
 	u32 buffer_types[NUM_PAGES_WITH_PERF_TIMLINE_DSP_K_SHAREDBUF] = {0};
 	u32 pages_per_buf[NUM_PAGES_WITH_PERF_TIMLINE_DSP_K_SHAREDBUF] = {0};
-	u32 flat_pages_len = 0;
-	u32 num_buffers = 0;
-	u32 pageslen = 1;
+	u32 flat_pages_len = 0, num_buffers = 0, pageslen = 1, flat_pages_cap = 0;
 
 	bool discrete_spawn = false;
 	int memlen;
@@ -5287,7 +5283,30 @@ static int fastrpc_init_create_process(struct fastrpc_user *fl,
 	}
 
 	ioctl.inv.handle = FASTRPC_INIT_HANDLE;
+	/*
+	 * NUM_PAGES_WITH_PERF_TIMLINE_DSP_K_SHAREDBUF assumes one page slot per
+	 * buffer, including the FASTRPC_NUM_SG_CAPABLE_BUFS SG-capable ones. But an
+	 * SG-capable buffer can be backed by scattered physical pages, so at alloc
+	 * time it may need up to QNA_MAX_SG_BLOCKS_PER_BUF slots instead of just 1.
+	 * To size flat_pages for that worst case, drop the 1 slot each SG-capable
+	 * buffer was already given (-FASTRPC_NUM_SG_CAPABLE_BUFS) and grant it
+	 * QNA_MAX_SG_BLOCKS_PER_BUF slots instead
+	 * (+FASTRPC_NUM_SG_CAPABLE_BUFS * QNA_MAX_SG_BLOCKS_PER_BUF).
+	 */
 	if (discrete_spawn) {
+		flat_pages_cap = NUM_PAGES_WITH_PERF_TIMLINE_DSP_K_SHAREDBUF -
+			FASTRPC_NUM_SG_CAPABLE_BUFS;
+#ifdef CONFIG_FASTRPC_QNA
+		flat_pages_cap += FASTRPC_NUM_SG_CAPABLE_BUFS *
+			QNA_MAX_SG_BLOCKS_PER_BUF;
+#endif
+		flat_pages = kcalloc(flat_pages_cap,
+			sizeof(*flat_pages), GFP_KERNEL);
+		if (!flat_pages) {
+			err = -ENOMEM;
+			goto err_cleanup;
+		}
+
 		inbuf_sgl.pgid = fl->tgid_frpc;
 		inbuf_sgl.namelen = strlen(fl->name) + 1;
 		inbuf_sgl.filelen = init.filelen;
@@ -5295,7 +5314,8 @@ static int fastrpc_init_create_process(struct fastrpc_user *fl,
 		inbuf_sgl.siglen = init.siglen;
 
 		err = fastrpc_build_init_create_sgl(fl, pages, pageslen,
-			flat_pages, ARRAY_SIZE(flat_pages), &flat_pages_len,
+			flat_pages, flat_pages_cap,
+			&flat_pages_len,
 			buffer_types, pages_per_buf, ARRAY_SIZE(buffer_types),
 			&num_buffers);
 		if (err)
@@ -5391,6 +5411,7 @@ static int fastrpc_init_create_process(struct fastrpc_user *fl,
 		fl->proc_init_sharedbuf = NULL;
 	}
 	kfree(file);
+	kfree(flat_pages);
 
 	return 0;
 
@@ -5431,6 +5452,7 @@ err_cleanup:
 err_out:
 	fastrpc_release_discrete_card(fl);
 	kfree(file);
+	kfree(flat_pages);
 	/* Reset the process state to its default in case of an error. */
 	atomic_set(&fl->state, DEFAULT_PROC_STATE);
 	return err;

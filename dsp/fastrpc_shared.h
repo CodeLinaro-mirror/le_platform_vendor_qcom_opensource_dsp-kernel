@@ -295,9 +295,6 @@ struct qna_discrete_alloc;
 #define NUM_PAGES_WITH_DSP_RTOS_MEM_DONATION   6
 #define NUM_PAGES_WITH_PRELOAD_BUF             7
 
-/* Max scatter-gather blocks per buffer. */
-#define FASTRPC_MAX_SG_PAGES_PER_BUF 16
-
 /*
  * Exactly 3 of the 9 buffer types (init_mem/rootheap/dbglogbuf) can be SG,
  * the other 6 are single-page.

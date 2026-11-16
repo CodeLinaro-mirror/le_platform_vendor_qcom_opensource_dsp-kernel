@@ -42,7 +42,6 @@
 #include <linux/pci.h>
 #define CREATE_TRACE_POINTS
 #include "fastrpc_trace.h"
-#include "fastrpc_timeline.h"
 
 /*
  * The size of the hash table used to store fastrpc domains.
@@ -7658,6 +7657,17 @@ static int fastrpc_remote_process_state_dump(struct fastrpc_user *fl,
 	return err;
 }
 
+/**
+ * fastrpc_get_queue_id() - Get queue id from signal id.
+ * @signal_id: signal id.
+ *
+ * Return: queue id.
+ */
+static __always_inline u32 fastrpc_get_queue_id(u32 signal_id) {
+	return (signal_id / (FASTRPC_DSPSIGNAL_NUM_SIGNALS /
+		FASTRPC_DSPSIGNAL_GROUP_SIZE));
+}
+
 static int fastrpc_dspsignal_signal(struct fastrpc_user *fl,
 			     struct fastrpc_internal_dspsignal *fsig)
 {
@@ -7665,6 +7675,7 @@ static int fastrpc_dspsignal_signal(struct fastrpc_user *fl,
 	struct fastrpc_channel_ctx *cctx = NULL;
 	u64 msg = 0;
 	u32 signal_id = fsig->signal_id;
+	u32 queue_id = fastrpc_get_queue_id(signal_id);
 
 	dev_dbg(fl->cctx->dev, "Send signal PID %u, unique fastrpc pid %u signal %u\n",
 					fl->tgid_app, fl->tgid_frpc, signal_id);
@@ -7676,6 +7687,7 @@ static int fastrpc_dspsignal_signal(struct fastrpc_user *fl,
 	}
 
 	msg = (((uint64_t)fl->tgid_frpc) << 32) | ((uint64_t)fsig->signal_id);
+	fastrpc_timeline_record(66, queue_id, fl->fastrpc_timeline_obj);
 	err = fastrpc_transport_send(cctx, (void *)&msg, sizeof(msg));
 	trace_fastrpc_dspsignal("signal", signal_id, 0, 0);
 
@@ -7692,6 +7704,7 @@ static int fastrpc_dspsignal_wait(struct fastrpc_user *fl,
 	struct fastrpc_dspsignal *s = NULL;
 	long ret = 0;
 	unsigned long irq_flags = 0;
+	u32 queue_id = fastrpc_get_queue_id(signal_id);
 
 	dev_dbg(fl->cctx->dev, "Wait for signal %u\n", signal_id);
 	if (!(signal_id <FASTRPC_DSPSIGNAL_NUM_SIGNALS)) {
@@ -7726,10 +7739,12 @@ static int fastrpc_dspsignal_wait(struct fastrpc_user *fl,
 	}
 	spin_unlock_irqrestore(&fl->dspsignals_lock, irq_flags);
 	trace_fastrpc_dspsignal("wait", signal_id, s->state, fsig->timeout_usec);
+	fastrpc_timeline_record(71, queue_id, fl->fastrpc_timeline_obj);
 	if (timeout_usec != FASTRPC_DSPSIGNAL_TIMEOUT_NONE)
 		ret = wait_for_completion_interruptible_timeout(&s->comp, timeout);
 	else
 		ret = wait_for_completion_interruptible(&s->comp);
+	fastrpc_timeline_record(95, queue_id, fl->fastrpc_timeline_obj);
 	trace_fastrpc_dspsignal("wakeup", signal_id, s->state, fsig->timeout_usec);
 
 	if (timeout_usec != FASTRPC_DSPSIGNAL_TIMEOUT_NONE && ret == 0) {
@@ -7919,12 +7934,15 @@ static int fastrpc_dspsignal_cancel_wait(struct fastrpc_user *fl,
 static int fastrpc_invoke_dspsignal(struct fastrpc_user *fl, struct fastrpc_internal_dspsignal *fsig)
 {
 	int err = 0;
+	u32 queue_id = fastrpc_get_queue_id(fsig->signal_id);
 
 	switch(fsig->req) {
 	case FASTRPC_DSPSIGNAL_SIGNAL:
+		fastrpc_timeline_record(65, queue_id, fl->fastrpc_timeline_obj);
 		err = fastrpc_dspsignal_signal(fl,fsig);
 		break;
 	case FASTRPC_DSPSIGNAL_WAIT :
+		fastrpc_timeline_record(70, queue_id, fl->fastrpc_timeline_obj);
 		err = fastrpc_dspsignal_wait(fl,fsig);
 		break;
 	case FASTRPC_DSPSIGNAL_CREATE :
@@ -11662,6 +11680,7 @@ static void fastrpc_handle_signal_rpmsg(uint64_t msg, struct fastrpc_channel_ctx
 	unsigned long irq_flags = 0;
 	bool process_found = false;
 	int err;
+	u32 queue_id = fastrpc_get_queue_id(signal_id);
 
 	if (signal_id >=FASTRPC_DSPSIGNAL_NUM_SIGNALS)
 		return;
@@ -11693,6 +11712,7 @@ out:
 		return;
 	}
 
+	fastrpc_timeline_record(94, queue_id, fl->fastrpc_timeline_obj);
 	spin_lock_irqsave(&fl->dspsignals_lock, irq_flags);
 	if (fl->signal_groups[signal_id /FASTRPC_DSPSIGNAL_GROUP_SIZE]) {
 		struct fastrpc_dspsignal *group =

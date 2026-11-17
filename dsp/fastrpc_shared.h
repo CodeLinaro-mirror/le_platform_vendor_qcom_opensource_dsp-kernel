@@ -1246,6 +1246,8 @@ struct fastrpc_user {
 #ifdef VERBOSE_LOG
 	struct fastrpc_log_buf log_buf;
 #endif
+	/* Flag to indicate whether the PM QoS vote is currently active. */
+	bool pm_qos_vote_active;
 };
 
 struct fastrpc_ctrl_latency {

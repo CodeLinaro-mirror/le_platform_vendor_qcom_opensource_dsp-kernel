@@ -343,6 +343,19 @@ static int fastrpc_flush_args(struct fastrpc_invoke_ctx *ctx,
 			}
 		}
 	}
+
+	/*
+	 * The loop above only cache-maintains fd-backed buffers (map != NULL).
+	 * Inline arguments (fd == -1, e.g. the pgid/pid fields in
+	 * init_attach/init_create/mem_map) are copied straight into
+	 * ctx->buf by fastrpc_get_args() and never go through a map, so on
+	 * non-coherent targets explicitly flush the whole metadata buffer
+	 * here before the DSP reads ctx->buf->phys.
+	 */
+	if (ctx->buf && ctx->buf->dmabuf) {
+		dma_buf_begin_cpu_access(ctx->buf->dmabuf, DMA_TO_DEVICE);
+		dma_buf_end_cpu_access(ctx->buf->dmabuf, DMA_TO_DEVICE);
+	}
 	return 0;
 }
 

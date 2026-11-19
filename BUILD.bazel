@@ -111,5 +111,9 @@ define_modules("malabar", "consolidate", "no")
 
 define_modules("malabar", "perf", "no")
 
+define_modules("kalama-le", "debug-defconfig", "no")
+
+define_modules("kalama-le", "defconfig", "no")
+
 define_target_modules()
 

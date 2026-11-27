@@ -295,9 +295,6 @@ struct qna_discrete_alloc;
 #define NUM_PAGES_WITH_DSP_RTOS_MEM_DONATION   6
 #define NUM_PAGES_WITH_PRELOAD_BUF             7
 
-/* Max scatter-gather blocks per buffer. */
-#define FASTRPC_MAX_SG_PAGES_PER_BUF 16
-
 /*
  * Exactly 3 of the 9 buffer types (init_mem/rootheap/dbglogbuf) can be SG,
  * the other 6 are single-page.
@@ -338,6 +335,11 @@ struct qna_discrete_alloc;
 
 /* Default buffer size for preload memory */
 #define FASTRPC_DEFAULT_PRELOAD_BUF_SIZE (0x500000)
+
+#ifdef CONFIG_FASTRPC_QNA
+/* Default preload buffer size for discrete domains */
+#define FASTRPC_DISCRETE_PRELOAD_BUF_SIZE (4ULL * 1024 * 1024)
+#endif
 
 /* Position of priority in frpc tid for glink msg packet */
 #define PRIORITY_POS_IN_FRPC_TID 26
@@ -936,6 +938,7 @@ struct frpc_transport_session_control {
 	bool remote_server_online;             // Flag to indicate remote server status
 	struct work_struct work;               // work for handling incoming messages
 	struct workqueue_struct *wq;           // workqueue to post @work on
+	struct timespec64 missed_del_notif_ts; // last new_server seen after a missed del_server
 };
 
 struct fastrpc_phy_page {
@@ -1522,6 +1525,13 @@ struct fastrpc_channel_ctx {
 	struct completion rpmsg_remove_start;
 	/* Buffer donated for preloading operations */
 	struct fastrpc_buf *preload_buf;
+#ifdef CONFIG_FASTRPC_QNA
+	/*
+	 * Contiguous local discrete buffer donated for shell preloading on
+	 * discrete domain.
+	 */
+	struct qna_discrete_alloc *preload_sg;
+#endif
 	/* Per-channel NPU workinfo FIFO queue */
 	struct npu_workinfo_node *npu_workinfo_head;
 	struct npu_workinfo_node *npu_workinfo_tail;
@@ -2224,5 +2234,8 @@ int fastrpc_setup_service_locator(struct fastrpc_channel_ctx *cctx, char *client
 				char *service_name, char *service_path, int spd_session);
 int fastrpc_npu_post_workinfo(struct fastrpc_channel_ctx *cctx,
 			      struct npu_work_info *info);
+struct fastrpc_channel_ctx *fastrpc_get_cb_cctx(struct device *dev);
+void fastrpc_transport_release_cctx(void);
+void fastrpc_deregister_device_nodes(void);
 
 #endif /* __FASTRPC_SHARED_H__ */

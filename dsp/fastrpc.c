@@ -3922,7 +3922,7 @@ static void fastrpc_discrete_free_sg(struct qna_discrete_alloc **sg)
  *
  * Issues a QNA_MEM_ALLOC to the QNA memory manager on the channel's
  * domain. Fails if the resulting allocation is too scattered to fit
- * within FASTRPC_MAX_SG_PAGES_PER_BUF blocks.
+ * within QNA_MAX_SG_BLOCKS_PER_BUF blocks.
  *
  * Returns 0 on success, negative errno on failure.
  */
@@ -3962,11 +3962,62 @@ static int fastrpc_qna_alloc(struct fastrpc_channel_ctx *cctx,
 		return -EINVAL;
 	}
 
-	if (alloc->num_blocks > FASTRPC_MAX_SG_PAGES_PER_BUF) {
+	if (alloc->num_blocks > QNA_MAX_SG_BLOCKS_PER_BUF) {
 		dev_err(cctx->dev, "Error: %s: %s SG has %llu blocks, exceeds cap %u\n",
-			__func__, label, alloc->num_blocks, FASTRPC_MAX_SG_PAGES_PER_BUF);
+			__func__, label, alloc->num_blocks, QNA_MAX_SG_BLOCKS_PER_BUF);
 		fastrpc_discrete_free_sg(&alloc);
 		return -E2BIG;
+	}
+	*sg = alloc;
+	return 0;
+}
+
+/*
+ * Allocate the single contiguous local-memory block used for shell
+ * preloading on discrete domains. The QNA descriptor is channel-scoped and
+ * is released when the FastRPC channel is removed.
+ */
+static int fastrpc_qna_alloc_preload(struct fastrpc_channel_ctx *cctx,
+	struct qna_discrete_alloc **sg)
+{
+	struct qna_discrete_alloc *alloc = NULL;
+	unsigned int domain_id = (unsigned int)cctx->domain->instance_id;
+	struct qna_mem_alloc_params alloc_params = {
+		.size        = FASTRPC_DISCRETE_PRELOAD_BUF_SIZE,
+		.flags       = QNA_MEM_FLAG_CHANNEL_SCOPED |
+				QNA_MEM_FLAG_CONTIG_ALIGN,
+		.type        = FASTRPC_DISCRETE_LOCAL_MEM,
+		.domains     = &domain_id,
+		.num_domains = 1,
+		.card_no     = cctx->domain->card,
+		.label       = "preload",
+	};
+	struct qna_mem_req_payload req = {
+		.req_id = QNA_MEM_ALLOC,
+		.params = &alloc_params,
+		.size   = sizeof(alloc_params),
+	};
+	int err;
+
+	err = qna_mem_request(&req);
+	if (err) {
+		dev_err(cctx->dev,
+			"Error %d: %s: QNA preload alloc of size %llu failed for domain %u\n",
+			err, __func__, alloc_params.size, domain_id);
+		return err;
+	}
+
+	alloc = alloc_params.alloc;
+	if (!alloc || !alloc->blocks || alloc->num_blocks != 1 ||
+		alloc->total_size != FASTRPC_DISCRETE_PRELOAD_BUF_SIZE ||
+		alloc->blocks[0].size != FASTRPC_DISCRETE_PRELOAD_BUF_SIZE) {
+		dev_err(cctx->dev,
+			"Error: %s: invalid QNA preload allocation for domain %u\n",
+			__func__, domain_id);
+		if (alloc)
+			fastrpc_discrete_free_sg(&alloc);
+
+		return -EINVAL;
 	}
 	*sg = alloc;
 	return 0;
@@ -4439,6 +4490,10 @@ bail:
  */
 static void fastrpc_preload_mem_free(struct fastrpc_channel_ctx *cctx)
 {
+#ifdef CONFIG_FASTRPC_QNA
+	if (cctx->preload_sg)
+		fastrpc_discrete_free_sg(&cctx->preload_sg);
+#endif
 	if (!cctx->preload_buf)
 		return;
 	__fastrpc_buf_free(cctx->preload_buf);
@@ -4467,10 +4522,55 @@ static int fastrpc_preload_mem_alloc(struct fastrpc_channel_ctx *cctx,
 	int err = 0;
 	unsigned long flags = 0;
 	struct fastrpc_buf *buf = NULL;
+#ifdef CONFIG_FASTRPC_QNA
+	struct qna_discrete_alloc *sg = NULL;
+#endif
 
 
 	if (!cctx->dsp_attributes[FASTRPC_PRELOAD_SUPPORT])
 		return err;
+
+#ifdef CONFIG_FASTRPC_QNA
+	/* For discrete domains, allocate preload buf from discrete memory */
+	if (cctx->domain->card > SOC_CARD_ID) {
+		if (!cctx->preload_sg) {
+			err = fastrpc_qna_alloc_preload(cctx, &sg);
+			if (err)
+				goto bail;
+		}
+
+		spin_lock_irqsave(&cctx->lock, flags);
+		if (!cctx->preload_sg) {
+			cctx->preload_sg = sg;
+			sg = NULL;
+		}
+		spin_unlock_irqrestore(&cctx->lock, flags);
+
+		if (sg)
+			fastrpc_discrete_free_sg(&sg);
+
+		if (!cctx->preload_sg) {
+			err = -ENOMEM;
+			goto bail;
+		}
+
+		/* QNA returns a physical address; publish it explicitly as SID 0. */
+		*pageslen = page_num;
+		pages[page_num - 1].addr = cctx->preload_sg->blocks[0].addr;
+		RECONSTRUCT_IOVA_FROM_SID_PA((u64)0, pages[page_num - 1].addr,
+			SID_POS_IN_IOVA);
+		pages[page_num - 1].size = cctx->preload_sg->blocks[0].size;
+		return 0;
+	}
+#else
+	if (cctx->domain->card > SOC_CARD_ID) {
+		err = -ENODEV;
+		dev_err(cctx->dev,
+			"Error %d: %s: discrete mem-mgr unavailable for card %u\n",
+			err, __func__, cctx->domain->card);
+		goto bail;
+	}
+#endif
 
 	if (!cctx->preload_buf) {
 		err = fastrpc_alloc_root_session_buf(cctx, &buf,
@@ -4895,9 +4995,7 @@ static int fastrpc_init_create_process(struct fastrpc_user *fl,
 	struct fastrpc_invoke_args args[FASTRPC_CREATE_PROCESS_NARGS] = {0};
 	struct fastrpc_enhanced_invoke ioctl;
 	struct fastrpc_phy_page pages[NUM_PAGES_WITH_PERF_TIMLINE_DSP_K_SHAREDBUF] = {0};
-	struct fastrpc_phy_page flat_pages[(NUM_PAGES_WITH_PERF_TIMLINE_DSP_K_SHAREDBUF -
-		FASTRPC_NUM_SG_CAPABLE_BUFS) +
-		FASTRPC_NUM_SG_CAPABLE_BUFS * FASTRPC_MAX_SG_PAGES_PER_BUF] = {0};
+	struct fastrpc_phy_page *flat_pages = NULL;
 	struct fastrpc_map *configmap = NULL;
 	struct fastrpc_buf *imem = NULL;
 	struct fastrpc_pool_ctx *sctx = NULL;
@@ -4906,9 +5004,7 @@ static int fastrpc_init_create_process(struct fastrpc_user *fl,
 	struct fastrpc_process_create_sgl_args inbuf_sgl = {0};
 	u32 buffer_types[NUM_PAGES_WITH_PERF_TIMLINE_DSP_K_SHAREDBUF] = {0};
 	u32 pages_per_buf[NUM_PAGES_WITH_PERF_TIMLINE_DSP_K_SHAREDBUF] = {0};
-	u32 flat_pages_len = 0;
-	u32 num_buffers = 0;
-	u32 pageslen = 1;
+	u32 flat_pages_len = 0, num_buffers = 0, pageslen = 1, flat_pages_cap = 0;
 
 	bool discrete_spawn = false;
 	int memlen;
@@ -5187,7 +5283,30 @@ static int fastrpc_init_create_process(struct fastrpc_user *fl,
 	}
 
 	ioctl.inv.handle = FASTRPC_INIT_HANDLE;
+	/*
+	 * NUM_PAGES_WITH_PERF_TIMLINE_DSP_K_SHAREDBUF assumes one page slot per
+	 * buffer, including the FASTRPC_NUM_SG_CAPABLE_BUFS SG-capable ones. But an
+	 * SG-capable buffer can be backed by scattered physical pages, so at alloc
+	 * time it may need up to QNA_MAX_SG_BLOCKS_PER_BUF slots instead of just 1.
+	 * To size flat_pages for that worst case, drop the 1 slot each SG-capable
+	 * buffer was already given (-FASTRPC_NUM_SG_CAPABLE_BUFS) and grant it
+	 * QNA_MAX_SG_BLOCKS_PER_BUF slots instead
+	 * (+FASTRPC_NUM_SG_CAPABLE_BUFS * QNA_MAX_SG_BLOCKS_PER_BUF).
+	 */
 	if (discrete_spawn) {
+		flat_pages_cap = NUM_PAGES_WITH_PERF_TIMLINE_DSP_K_SHAREDBUF -
+			FASTRPC_NUM_SG_CAPABLE_BUFS;
+#ifdef CONFIG_FASTRPC_QNA
+		flat_pages_cap += FASTRPC_NUM_SG_CAPABLE_BUFS *
+			QNA_MAX_SG_BLOCKS_PER_BUF;
+#endif
+		flat_pages = kcalloc(flat_pages_cap,
+			sizeof(*flat_pages), GFP_KERNEL);
+		if (!flat_pages) {
+			err = -ENOMEM;
+			goto err_cleanup;
+		}
+
 		inbuf_sgl.pgid = fl->tgid_frpc;
 		inbuf_sgl.namelen = strlen(fl->name) + 1;
 		inbuf_sgl.filelen = init.filelen;
@@ -5195,7 +5314,8 @@ static int fastrpc_init_create_process(struct fastrpc_user *fl,
 		inbuf_sgl.siglen = init.siglen;
 
 		err = fastrpc_build_init_create_sgl(fl, pages, pageslen,
-			flat_pages, ARRAY_SIZE(flat_pages), &flat_pages_len,
+			flat_pages, flat_pages_cap,
+			&flat_pages_len,
 			buffer_types, pages_per_buf, ARRAY_SIZE(buffer_types),
 			&num_buffers);
 		if (err)
@@ -5291,6 +5411,7 @@ static int fastrpc_init_create_process(struct fastrpc_user *fl,
 		fl->proc_init_sharedbuf = NULL;
 	}
 	kfree(file);
+	kfree(flat_pages);
 
 	return 0;
 
@@ -5331,6 +5452,7 @@ err_cleanup:
 err_out:
 	fastrpc_release_discrete_card(fl);
 	kfree(file);
+	kfree(flat_pages);
 	/* Reset the process state to its default in case of an error. */
 	atomic_set(&fl->state, DEFAULT_PROC_STATE);
 	return err;
@@ -5394,9 +5516,21 @@ void fastrpc_free_user(struct fastrpc_user *fl)
 {
 	struct fastrpc_map *map = NULL, *m = NULL;
 	struct fastrpc_buf *imem = NULL;
+	unsigned long flags;
+	struct fastrpc_notif_rsp *inotif, *n1;
 
 	/* Abort all scheduler jobs owned by this user */
 	fastrpc_scheduler_user_cleanup(fl);
+
+	spin_lock_irqsave(&fl->proc_state_notif.nqlock, flags);
+	atomic_add(1, &fl->proc_state_notif.notif_queue_count);
+	wake_up_interruptible(&fl->proc_state_notif.notif_wait_queue);
+	list_for_each_entry_safe(inotif, n1, &fl->notif_queue, notifn) {
+		list_del_init(&inotif->notifn);
+		atomic_sub(1, &fl->proc_state_notif.notif_queue_count);
+		kfree(inotif);
+	}
+	spin_unlock_irqrestore(&fl->proc_state_notif.nqlock, flags);
 
 	fastrpc_context_list_free(fl);
 
@@ -10876,6 +11010,12 @@ void frpc_coredump(struct fastrpc_channel_ctx *cctx,
 	unsigned long flags;
 	struct list_head lgmaps_list;
 
+	/*
+	 * Skip coredump for discrete NSP domains
+	 */
+	if (cctx->domain->card != SOC_CARD_ID)
+		return;
+
 	INIT_LIST_HEAD(&lgmaps_list);
 
 	spin_lock_irqsave(&cctx->lock, flags);
@@ -11362,7 +11502,7 @@ static int fastrpc_cb_probe(struct platform_device *pdev)
 				buf->phys, buf->size, NUMA_NO_NODE);
 		if (err) {
 				dev_err(&pdev->dev, "gen_pool_add_virt failed with err %d", err);
-			goto genpool_add_bail;
+			goto genpool_create_bail;
 		}
 		smmucb->frpc_genpool = gen_pool;
 		smmucb->frpc_genpool_buf = buf;
@@ -11418,8 +11558,6 @@ bail:
 	if (!err)
 		dev_info(dev, "Successfully added %s", dev->kobj.name);
 	return err;
-genpool_add_bail:
-	gen_pool_destroy(gen_pool);
 genpool_create_bail:
 	iommu_unmap(domain, smmucb->genpool_iova, smmucb->genpool_size);
 iommu_map_bail:
@@ -11444,10 +11582,7 @@ static void fastrpc_genpool_free(struct fastrpc_smmu *smmucb)
 	if (!smmucb)
 		return;
 	buf = smmucb->frpc_genpool_buf;
-	if (smmucb->frpc_genpool) {
-		gen_pool_destroy(smmucb->frpc_genpool);
-		smmucb->frpc_genpool = NULL;
-	}
+	smmucb->frpc_genpool = NULL;
 	if (buf && smmucb->dev) {
 		domain = iommu_get_domain_for_dev(smmucb->dev);
 		if (domain) {
@@ -11468,12 +11603,17 @@ static void fastrpc_cb_remove(struct platform_device *pdev)
 static int fastrpc_cb_remove(struct platform_device *pdev)
 #endif
 {
-	struct fastrpc_channel_ctx *cctx = dev_get_drvdata(pdev->dev.parent);
+	struct fastrpc_channel_ctx *cctx = fastrpc_get_cb_cctx(&pdev->dev);
 	struct fastrpc_smmu *smmucb = dev_get_drvdata(&pdev->dev),
 							*ismmucb = NULL;
 	struct fastrpc_pool_ctx *sess = smmucb->sess;
 	unsigned long flags;
 	int i = 0, j = 0;
+
+	if (!cctx) {
+		dev_err(&pdev->dev, "%s: channel ctx not available, Skip cb cleanup\n", __func__);
+		goto bail;
+	}
 
 	if (sess->pd_type == ROOT_PD || sess->pd_type == NS_CHANNEL_SHARED) {
 		fastrpc_rootheap_buf_list_free(cctx);
@@ -11506,6 +11646,7 @@ static int fastrpc_cb_remove(struct platform_device *pdev)
 		}
 	}
 	spin_unlock_irqrestore(&cctx->lock, flags);
+bail:
 	dev_info(&pdev->dev, "Successfully removed %s", pdev->dev.kobj.name);
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 10, 0)
         return 0;
@@ -12497,7 +12638,9 @@ static int fastrpc_init(void)
 	return 0;
 
 transport_init_bail:
+	fastrpc_deregister_device_nodes();
 	platform_driver_unregister(&fastrpc_cb_driver);
+	fastrpc_transport_release_cctx();
 platform_register_bail:
 	fastrpc_sysfs_deregister_kset();
 	idr_destroy(&g_frpc.mdctx_idr);
@@ -12516,6 +12659,7 @@ static void fastrpc_exit(void)
 	fastrpc_sysfs_deregister_kset();
 	mutex_destroy(&g_frpc.hmut);
 	fastrpc_transport_deinit();
+	fastrpc_transport_release_cctx();
 #ifdef CONFIG_DEBUG_FS
 	debugfs_remove_recursive(g_frpc.debugfs_root);
 #endif

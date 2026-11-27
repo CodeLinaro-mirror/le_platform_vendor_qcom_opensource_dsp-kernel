@@ -266,6 +266,7 @@ static void fastrpc_recv_new_server(struct frpc_transport_session_control *sessi
 {
 	u32 remote_server_instance = session_control->remote_server_instance;
 	int err = 0;
+	bool missed_del_server = false;
 
 	/* Ignore EOF marker */
 	if (!node && !port) {
@@ -284,13 +285,21 @@ static void fastrpc_recv_new_server(struct frpc_transport_session_control *sessi
 	}
 
 	mutex_lock(&session_control->frpc_socket.socket_mutex);
+	if (session_control->remote_server_online) {
+		ktime_get_boottime_ts64(&session_control->missed_del_notif_ts);
+		missed_del_server = true;
+	}
 	session_control->frpc_socket.remote_sock_addr.sq_family = AF_QIPCRTR;
 	session_control->frpc_socket.remote_sock_addr.sq_node = node;
 	session_control->frpc_socket.remote_sock_addr.sq_port = port;
 	session_control->remote_server_online = true;
 	mutex_unlock(&session_control->frpc_socket.socket_mutex);
-	dev_info(scctx->dev, "Remote server is up: remote ID (0x%x), node %u, port %u",
-				remote_server_instance, node, port);
+	if (missed_del_server)
+		dev_warn(scctx->dev,
+				"Remote server (0x%x) re-registered without a preceding del_server notification\n",
+				remote_server_instance);
+	dev_info(scctx->dev, "Remote server is up: remote ID (0x%x), node %u, port %u, missed_del_server %d\n",
+				remote_server_instance, node, port, missed_del_server);
 }
 
 static void fastrpc_recv_del_server(struct frpc_transport_session_control *session_control,
@@ -485,7 +494,9 @@ int fastrpc_transport_send(struct fastrpc_channel_ctx *cctx, void *rpc_msg, uint
 	}
 
 	ret = kernel_sendmsg(frpc_socket->sock, &remote_server, &msg, 1, msg.iov_len);
-	if (ret > 0)
+	if (ret < 0)
+		dev_err_ratelimited(scctx->dev, "Transport send failed with ret %d\n", ret);
+	else
 		ret = 0;
 
 	mutex_unlock(&frpc_socket->socket_mutex);
@@ -567,6 +578,31 @@ static int register_remote_server_notifications(struct fastrpc_socket *frpc_sock
 }
 
 /**
+ * fastrpc_socket_device_deregister() - Deregister fastrpc misc device nodes.
+ *
+ * Deregister the device nodes created for scctx during CB probe. The
+ * device node memory is devm-managed on the CB device, so this must be
+ * called before the CB device is unbound.
+ */
+static void fastrpc_socket_device_deregister(void)
+{
+	if (!scctx)
+		return;
+	if (scctx->fdevice) {
+		misc_deregister(&scctx->fdevice->miscdev);
+		scctx->fdevice = NULL;
+	}
+	if (scctx->legacy_fdevice) {
+		misc_deregister(&scctx->legacy_fdevice->miscdev);
+		scctx->legacy_fdevice = NULL;
+	}
+	if (scctx->legacy_secure_fdevice) {
+		misc_deregister(&scctx->legacy_secure_fdevice->miscdev);
+		scctx->legacy_secure_fdevice = NULL;
+	}
+}
+
+/**
  * fastrpc_transport_init() - Initialize sockets for fastrpc driver.
  *
  * Initialize and create all sockets that are enabled from all channels
@@ -594,7 +630,7 @@ int fastrpc_transport_init(void)
 	mutex_init(&g_frpc_dma_heaps.heap_mut);
 
 	sock = create_socket(session_control);
-	if (!sock) {
+	if (IS_ERR(sock)) {
 		err = PTR_ERR(sock);
 		goto bail;
 	}
@@ -625,10 +661,7 @@ int fastrpc_transport_init(void)
 	err = 0;
 bail:
 	if (err) {
-		kfree(scctx->domain);
-		scctx->domain = NULL;
-		kvfree(scctx);
-		scctx = NULL;
+		fastrpc_transport_deinit();
 		pr_err("fastrpc_transport_init failed with err %d\n", err);
 	}
 	return err;
@@ -696,4 +729,37 @@ void ssr_timer_callback(struct timer_list *timer)
 bool fastrpc_is_device_crashing(struct fastrpc_channel_ctx *cctx)
 {
 	return false;
+}
+
+void fastrpc_deregister_device_nodes(void)
+{
+	fastrpc_socket_device_deregister();
+}
+
+/**
+ * fastrpc_get_cb_cctx() - Get the channel context for a CB device.
+ * @dev: CB device (unused, single channel in trusted VM).
+ *
+ * Return: the global socket channel context, or NULL if not allocated.
+ */
+struct fastrpc_channel_ctx *fastrpc_get_cb_cctx(struct device *dev)
+{
+	return scctx;
+}
+
+/**
+ * fastrpc_transport_release_cctx() - Free the socket channel context.
+ *
+ * Must be called only after all CB devices are removed, as
+ * fastrpc_cb_remove() still accesses scctx.
+ */
+void fastrpc_transport_release_cctx(void)
+{
+	if (!scctx)
+		return;
+
+	kfree(scctx->domain);
+	scctx->domain = NULL;
+	kvfree(scctx);
+	scctx = NULL;
 }

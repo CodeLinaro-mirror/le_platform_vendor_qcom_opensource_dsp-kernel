@@ -19,6 +19,7 @@
 #include <linux/remoteproc.h>
 #include <linux/rpmsg/qcom_glink.h>
 
+int fastrpc_pm_users_update_latency(struct fastrpc_channel_ctx *cctx, u32 latency);
 void fastrpc_channel_ctx_put(struct fastrpc_channel_ctx *cctx);
 void fastrpc_channel_ctx_get(struct fastrpc_channel_ctx *cctx);
 void fastrpc_update_gctx(struct fastrpc_channel_ctx *cctx, int flag);
@@ -584,6 +585,61 @@ static const struct of_device_id fastrpc_rpmsg_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, fastrpc_rpmsg_of_match);
 
+static int fastrpc_suspend(struct device *dev)
+{
+	struct fastrpc_channel_ctx *cctx = dev_get_drvdata(dev);
+	int err = 0;
+
+	if (!cctx)
+		return 0;
+
+	dev_info(cctx->dev, "%s started", __func__);
+
+	/* SSR already owns this channel; let it proceed */
+	if (atomic_read(&cctx->teardown))
+		return 0;
+
+	/*
+	 * Remove latency QoS constraints so CPUs can enter deep idle.
+	 * Use update-not-remove so the request struct stays valid for resume.
+	 * fl->qos_request remains 1 to record "user had a vote".
+	 */
+	err = fastrpc_pm_users_update_latency(cctx, PM_QOS_RESUME_LATENCY_DEFAULT_VALUE);
+	if (err)
+		dev_err(cctx->dev, "%s: failed to remove QoS latency votes, err %d\n",
+			__func__, err);
+
+	return err;
+}
+
+static int fastrpc_resume(struct device *dev)
+{
+	struct fastrpc_channel_ctx *cctx = dev_get_drvdata(dev);
+	int err = 0;
+
+	if (!cctx)
+		return 0;
+
+	dev_info(cctx->dev, "%s started", __func__);
+
+	/*
+	 * Restore latency constraints for users who had an active vote before
+	 * suspend.  Skip if SSR tore down the channel in the meantime.
+	 */
+	if (!atomic_read(&cctx->teardown))
+		err = fastrpc_pm_users_update_latency(cctx, cctx->qos_latency);
+
+	if (err)
+		dev_err(cctx->dev, "%s: failed to restore QoS latency votes, err %d\n",
+			__func__, err);
+
+	return err;
+}
+
+static const struct dev_pm_ops fastrpc_pm_ops = {
+	SET_SYSTEM_SLEEP_PM_OPS(fastrpc_suspend, fastrpc_resume)
+};
+
 static struct rpmsg_driver fastrpc_driver = {
 	.probe = fastrpc_rpmsg_probe,
 	.remove = fastrpc_rpmsg_remove,
@@ -591,6 +647,7 @@ static struct rpmsg_driver fastrpc_driver = {
 	.drv = {
 		.name = "qcom,fastrpc",
 		.of_match_table = fastrpc_rpmsg_of_match,
+		.pm = &fastrpc_pm_ops,
 	},
 };
 

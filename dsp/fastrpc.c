@@ -2016,6 +2016,15 @@ get_err:
 		 * of the list, so it cannot be freed.
 		 */
 		kfree(map);
+	} else {
+		/*
+		 * The retained map stays on the list and is freed at process
+		 * teardown, which releases map->buf if it is set. The dma-buf
+		 * reference taken above is already released (or was never
+		 * taken), so do not leave stale pointers behind.
+		 */
+		map->buf = NULL;
+		map->attach = NULL;
 	}
 
 	return err;
